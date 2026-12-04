@@ -11,23 +11,31 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Verify paired release and extract into clean project
+      - name: Prepare isolated build paths
         shell: bash
         run: |
           set -euo pipefail
-          test -f Novera-source.zip
-          unzip -tq Novera-source.zip
-          sha256sum Novera-source.zip .github/workflows/novera-build.yml
-          test ! -e project || { echo "Unexpected preexisting project directory"; exit 1; }
-          mkdir project
-          # Only the archive is built; no files from old expanded source trees.
-          unzip -q Novera-source.zip -d project
-          python3 project/tools/ci-prepare.py project .github/workflows/novera-build.yml
-          echo "Commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-          echo "Source/workflow pair verified." >> "$GITHUB_STEP_SUMMARY"
+          base="$RUNNER_TEMP/novera-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$base/logs" "$base/dist"
+          printf 'NOVERA_CI_ROOT=%s\nNOVERA_PROJECT_DIR=%s\nNOVERA_CI_LOGS=%s\nNOVERA_DIST_DIR=%s\n' "$base" "$base/project" "$base/logs" "$base/dist" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify paired release in clean runner workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$NOVERA_CI_LOGS" "$NOVERA_DIST_DIR"
+          printf '### Novera build\n\nCommit: `%s`\n\n| Stage | Exit code |\n|---|---:|\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          (
+            set -euo pipefail
+            test -f Novera-source.zip
+            unzip -tq Novera-source.zip
+            sha256sum Novera-source.zip .github/workflows/novera-build.yml
+            mkdir "$NOVERA_PROJECT_DIR"
+            unzip -q Novera-source.zip -d "$NOVERA_PROJECT_DIR"
+            python3 "$NOVERA_PROJECT_DIR/tools/ci-prepare.py" "$NOVERA_PROJECT_DIR" .github/workflows/novera-build.yml
+          ) 2>&1 | tee "$NOVERA_CI_LOGS/preflight.log"
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -35,73 +43,91 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-      - name: Verify Android SDK
-        working-directory: project
-        run: bash tools/ci-sdk.sh
+      - name: Verify Android SDK and record versions
+        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
+        run: |
+          bash tools/ci-step.sh sdk bash tools/ci-sdk.sh
+          bash tools/ci-step.sh java java -version
+          bash tools/ci-step.sh gradle gradle --version
       - name: Independent JVM regression tests
-        working-directory: project
-        run: bash tools/check-core.sh
-      - name: Compile Android and run unit tests
-        working-directory: project
-        run: gradle --no-daemon --stacktrace :app:compileDebugJavaWithJavac :app:testDebugUnitTest :app:compileReleaseJavaWithJavac :app:testReleaseUnitTest
+        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
+        run: bash tools/ci-step.sh host bash tools/check-core.sh
+      - name: Resolve dependencies and compile Android
+        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
+        run: |
+          bash tools/ci-step.sh dependencies gradle --no-daemon --console=plain --stacktrace :app:dependencies --configuration debugRuntimeClasspath
+          bash tools/ci-step.sh debug-compile gradle --no-daemon --console=plain --stacktrace :app:compileDebugJavaWithJavac
+      - name: Run debug unit tests and check APK packaging
+        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
+        run: |
+          bash tools/ci-step.sh debug-tests gradle --no-daemon --console=plain --stacktrace :app:testDebugUnitTest
+          bash tools/ci-step.sh debug-package gradle --no-daemon --console=plain --stacktrace :app:assembleDebug
       - name: Android lint (mandatory)
-        working-directory: project
-        run: gradle --no-daemon --stacktrace :app:lintDebug :app:lintRelease
+        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
+        run: bash tools/ci-step.sh lint gradle --no-daemon --console=plain --stacktrace :app:lintDebug :app:lintRelease
       - name: Restore existing private signing key
         env:
           KEY_B64: ${{ secrets.NOVERA_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.NOVERA_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.NOVERA_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.NOVERA_KEY_PASSWORD }}
+        shell: bash
         run: |
           set -euo pipefail
-          : "${KEY_B64:?Missing NOVERA_KEYSTORE_BASE64}" "${STORE_PASSWORD:?Missing NOVERA_STORE_PASSWORD}" "${KEY_ALIAS:?Missing NOVERA_KEY_ALIAS}" "${KEY_PASSWORD:?Missing NOVERA_KEY_PASSWORD}"
+          for k in KEY_B64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [[ -z "${!k}" ]]; then echo "Missing signing secret mapping: $k" | tee -a "$NOVERA_CI_LOGS/signing.log"; exit 1; fi
+          done
           umask 077
-          printf '%s' "$KEY_B64" | base64 --decode > "$RUNNER_TEMP/novera-signing.p12"
-          keytool -list -keystore "$RUNNER_TEMP/novera-signing.p12" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null
-          keytool -exportcert -keystore "$RUNNER_TEMP/novera-signing.p12" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" -file "$RUNNER_TEMP/novera-cert.der" >/dev/null
-          echo "NOVERA_KEYSTORE_PATH=$RUNNER_TEMP/novera-signing.p12" >> "$GITHUB_ENV"
-      - name: Build signed release
-        working-directory: project
+          key="$NOVERA_CI_ROOT/signing.p12"
+          if ! printf '%s' "$KEY_B64" | base64 --decode > "$key"; then echo 'Keystore Base64 decoding failed' | tee -a "$NOVERA_CI_LOGS/signing.log"; exit 1; fi
+          if ! keytool -list -keystore "$key" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null 2>&1; then echo 'Existing keystore or alias/password validation failed' | tee -a "$NOVERA_CI_LOGS/signing.log"; exit 1; fi
+          keytool -exportcert -keystore "$key" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" -file "$NOVERA_CI_ROOT/cert.der" >/dev/null 2>&1
+          echo 'Existing signing certificate extracted' > "$NOVERA_CI_LOGS/signing.log"
+          echo "NOVERA_KEYSTORE_PATH=$key" >> "$GITHUB_ENV"
+      - name: Release tests and signed APK
+        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
         env:
           NOVERA_STORE_PASSWORD: ${{ secrets.NOVERA_STORE_PASSWORD }}
           NOVERA_KEY_ALIAS: ${{ secrets.NOVERA_KEY_ALIAS }}
           NOVERA_KEY_PASSWORD: ${{ secrets.NOVERA_KEY_PASSWORD }}
-        run: gradle --no-daemon --stacktrace :app:assembleRelease
-      - name: Verify APK signature and version
-        working-directory: project
+        run: |
+          bash tools/ci-step.sh release-tests gradle --no-daemon --console=plain --stacktrace :app:testReleaseUnitTest
+          bash tools/ci-step.sh release-package gradle --no-daemon --console=plain --stacktrace :app:assembleRelease
+      - name: Verify signed APK identity and archive
+        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
           apk=app/build/outputs/apk/release/app-release.apk
           sdk="$ANDROID_HOME/build-tools/35.0.0"
-          mkdir -p ci-logs "$GITHUB_WORKSPACE/dist"
-          "$sdk/apksigner" verify --verbose --print-certs "$apk" | tee ci-logs/signature.txt
-          cert=$(sha256sum "$RUNNER_TEMP/novera-cert.der" | cut -d' ' -f1)
-          grep -iFx "Signer #1 certificate SHA-256 digest: $cert" ci-logs/signature.txt
-          "$sdk/aapt" dump badging "$apk" > ci-logs/badging.txt
-          grep -F "package: name='com.novera.wallet' versionCode='$NOVERA_VERSION_CODE' versionName='$NOVERA_VERSION'" ci-logs/badging.txt
-          grep -Fx "sdkVersion:'31'" ci-logs/badging.txt
-          grep -Fx "targetSdkVersion:'35'" ci-logs/badging.txt
+          test -s "$apk"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" | tee "$NOVERA_CI_LOGS/signature.txt"
+          cert=$(sha256sum "$NOVERA_CI_ROOT/cert.der" | cut -d' ' -f1)
+          grep -iFx "Signer #1 certificate SHA-256 digest: $cert" "$NOVERA_CI_LOGS/signature.txt"
+          "$sdk/aapt" dump badging "$apk" > "$NOVERA_CI_LOGS/badging.txt"
+          grep -F "package: name='com.novera.wallet' versionCode='$NOVERA_VERSION_CODE' versionName='$NOVERA_VERSION'" "$NOVERA_CI_LOGS/badging.txt"
+          grep -Fx "sdkVersion:'31'" "$NOVERA_CI_LOGS/badging.txt"
+          grep -Fx "targetSdkVersion:'35'" "$NOVERA_CI_LOGS/badging.txt"
           "$sdk/zipalign" -c 4 "$apk"
-          cp "$apk" "$GITHUB_WORKSPACE/dist/Novera-v${NOVERA_VERSION}.apk"
-          cp ci-logs/signature.txt "$GITHUB_WORKSPACE/dist/"
-          (cd "$GITHUB_WORKSPACE/dist" && sha256sum *.apk > SHA256SUMS.txt)
+          cp "$apk" "$NOVERA_DIST_DIR/Novera-v${NOVERA_VERSION}.apk"
+          cp "$NOVERA_CI_LOGS/signature.txt" "$NOVERA_DIST_DIR/"
+          (cd "$NOVERA_DIST_DIR" && sha256sum *.apk > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: Novera-APK
-          path: dist/
+          path: ${{ env.NOVERA_DIST_DIR }}/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - name: Collect build diagnostics (even after failure)
+        uses: actions/upload-artifact@v4
         if: always()
         with:
           name: Novera-checks
           path: |
-            project/app/build/test-results/
-            project/app/build/reports/
-            project/app/build/intermediates/lint_intermediate_text_report/
-            project/ci-logs/
+            ${{ env.NOVERA_CI_LOGS }}/
+            ${{ env.NOVERA_PROJECT_DIR }}/app/build/test-results/
+            ${{ env.NOVERA_PROJECT_DIR }}/app/build/reports/
+            ${{ env.NOVERA_PROJECT_DIR }}/app/build/intermediates/lint_intermediate_text_report/
           if-no-files-found: warn
       - name: Remove temporary signing material
         if: always()
-        run: rm -f "$RUNNER_TEMP/novera-signing.p12" "$RUNNER_TEMP/novera-cert.der"
+        run: rm -f "$NOVERA_CI_ROOT/signing.p12" "$NOVERA_CI_ROOT/cert.der"

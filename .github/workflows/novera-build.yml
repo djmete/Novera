@@ -30,6 +30,25 @@ jobs:
           (
             set -euo pipefail
             test -f Novera-source.zip
+            python3 - Novera-source.zip <<'PYZIP'
+          import pathlib, stat, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              entries = archive.infolist()
+              names = set()
+              if not entries or len(entries) > 5000 or sum(i.file_size for i in entries) > 64 * 1024 * 1024:
+                  raise SystemExit('Source archive exceeds expected bounds')
+              for i in entries:
+                  name = i.filename
+                  parts = name.rstrip('/').split('/')
+                  mode = stat.S_IFMT(i.external_attr >> 16)
+                  if (not name or name.startswith('/') or '\\' in name or ':' in name or
+                      any(p in ('', '.', '..') for p in parts) or name.rstrip('/') in names or
+                      mode not in (0, stat.S_IFREG, stat.S_IFDIR) or i.flag_bits & 1):
+                      raise SystemExit('Unsafe or duplicate archive entry')
+                  names.add(name.rstrip('/'))
+              if not {'app/build.gradle', 'settings.gradle', '.github/workflows/novera-build.yml', 'tools/ci-prepare.py'} <= names:
+                  raise SystemExit('Source archive missing required root files')
+          PYZIP
             unzip -tq Novera-source.zip
             sha256sum Novera-source.zip .github/workflows/novera-build.yml
             mkdir "$NOVERA_PROJECT_DIR"
@@ -112,11 +131,35 @@ jobs:
           cp "$apk" "$NOVERA_DIST_DIR/Novera-v${NOVERA_VERSION}.apk"
           cp "$NOVERA_CI_LOGS/signature.txt" "$NOVERA_DIST_DIR/"
           (cd "$NOVERA_DIST_DIR" && sha256sum *.apk > SHA256SUMS.txt)
-      - uses: actions/upload-artifact@v4
+      - name: Upload verified APK
+        id: apk_artifact
+        uses: actions/upload-artifact@v4
         with:
           name: Novera-APK
           path: ${{ env.NOVERA_DIST_DIR }}/
           if-no-files-found: error
+          overwrite: true
+      - name: Write APK download summary
+        shell: bash
+        env:
+          APK_URL: ${{ steps.apk_artifact.outputs.artifact-url }}
+        run: |
+          set -euo pipefail
+          printf '\n### Signed APK ready\n\nVersion: `%s` (code `%s`)\n\n[Download Novera-APK](%s)\n\n' "$NOVERA_VERSION" "$NOVERA_VERSION_CODE" "$APK_URL" >> "$GITHUB_STEP_SUMMARY"
+          cat "$NOVERA_DIST_DIR/SHA256SUMS.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Explain failed build and diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            printf '\n### Build did not complete\n\nNo release APK is promised for a failed run. Download the `Novera-checks` artifact and inspect the failed stage.\n\n'
+            if [[ -f "$NOVERA_CI_LOGS/stages.tsv" ]]; then
+              printf '| Recorded stage | Exit code |\n|---|---:|\n'
+              while IFS=$'\t' read -r stage code; do printf '| %s | %s |\n' "$stage" "$code"; done < "$NOVERA_CI_LOGS/stages.tsv"
+            fi
+            printf '\nIf preflight failed, upload the paired ZIP and YML and start a new workflow run; do not rerun an older commit.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Collect build diagnostics (even after failure)
         uses: actions/upload-artifact@v4
         if: always()
@@ -128,6 +171,7 @@ jobs:
             ${{ env.NOVERA_PROJECT_DIR }}/app/build/reports/
             ${{ env.NOVERA_PROJECT_DIR }}/app/build/intermediates/lint_intermediate_text_report/
           if-no-files-found: warn
+          overwrite: true
       - name: Remove temporary signing material
         if: always()
         run: rm -f "$NOVERA_CI_ROOT/signing.p12" "$NOVERA_CI_ROOT/cert.der"

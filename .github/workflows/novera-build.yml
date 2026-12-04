@@ -1,11 +1,9 @@
 name: Novera Android build
 on:
   workflow_dispatch:
-  push:
-    branches: [main, master]
 concurrency:
   group: novera-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -19,8 +17,8 @@ jobs:
       - name: Prepare Android project (ZIP or source tree)
         run: |
           set -eu
-          if [ ! -f app/build.gradle ]; then
-            test -f Novera-source.zip || { echo 'Missing Novera-source.zip or app/build.gradle'; exit 1; }
+          if [ -f Novera-source.zip ]; then
+            unzip -tq Novera-source.zip
             unzip -oq Novera-source.zip -x '.github/*'
           fi
           test -f settings.gradle
@@ -58,26 +56,37 @@ jobs:
       - name: Pure Java core smoke check
         run: |
           set -eu
-          mkdir -p "$RUNNER_TEMP/novera-core"
-          javac -d "$RUNNER_TEMP/novera-core" app/src/main/java/com/novera/wallet/{Learning,CapitalPolicy,CandleQuality,WalkForward}.java tools/CoreSelfCheck.java
-          java -cp "$RUNNER_TEMP/novera-core" com.novera.wallet.CoreSelfCheck
+          if [ -f tools/check-core.sh ]; then
+            bash tools/check-core.sh
+          else
+            # Compatibility with v0.1.4 and earlier ZIPs.
+            OUT=$(mktemp -d)
+            trap 'rm -rf "$OUT"' EXIT
+            javac --release 17 -encoding UTF-8 -sourcepath app/src/main/java -d "$OUT" tools/CoreSelfCheck.java
+            java -cp "$OUT" com.novera.wallet.CoreSelfCheck
+          fi
       - name: Unit tests and lint
         run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug
       - name: Restore signing key
         env:
           KEY_B64: ${{ secrets.NOVERA_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.NOVERA_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NOVERA_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.NOVERA_KEY_PASSWORD }}
         run: |
           set -eu
           test -n "$KEY_B64" || { echo 'Missing signing secret; see GitHub-Secrets.txt'; exit 1; }
+          test -n "$STORE_PASSWORD" && test -n "$KEY_ALIAS" && test -n "$KEY_PASSWORD" || { echo "Missing signing credentials"; exit 1; }
           umask 077
           printf '%s' "$KEY_B64" | base64 --decode > "$RUNNER_TEMP/novera-signing.p12"
+          keytool -list -keystore "$RUNNER_TEMP/novera-signing.p12" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null
           echo "NOVERA_KEYSTORE_PATH=$RUNNER_TEMP/novera-signing.p12" >> "$GITHUB_ENV"
       - name: Build signed release
         env:
           NOVERA_STORE_PASSWORD: ${{ secrets.NOVERA_STORE_PASSWORD }}
           NOVERA_KEY_ALIAS: ${{ secrets.NOVERA_KEY_ALIAS }}
           NOVERA_KEY_PASSWORD: ${{ secrets.NOVERA_KEY_PASSWORD }}
-        run: gradle --no-daemon :app:assembleRelease
+        run: gradle --no-daemon --stacktrace :app:assembleRelease
       - name: Verify APK signature
         run: |
           set -eu
@@ -101,6 +110,8 @@ jobs:
             app/build/test-results/
             app/build/reports/tests/
             app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+            app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt
       - name: Delete transient signing file
         if: always()
         run: rm -f "$RUNNER_TEMP/novera-signing.p12"

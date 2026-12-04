@@ -1,102 +1,92 @@
 name: Novera Android build
 on:
   workflow_dispatch:
-concurrency:
-  group: novera-${{ github.ref }}
-  cancel-in-progress: false
 permissions:
   contents: read
+concurrency:
+  group: novera-release-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   apk:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Prepare Android project (ZIP or source tree)
+      - name: Verify paired release and extract into clean project
+        shell: bash
         run: |
-          set -eu
-          if [ -f Novera-source.zip ]; then
-            unzip -tq Novera-source.zip
-            unzip -oq Novera-source.zip -x '.github/*'
-          fi
-          test -f settings.gradle
-          test -f build.gradle
-          test -f app/build.gradle
-          VERSION=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" app/build.gradle)
-          test -n "$VERSION"
-          echo "Building Novera $VERSION"
-      - uses: actions/setup-java@v4
+          set -euo pipefail
+          test -f Novera-source.zip
+          unzip -tq Novera-source.zip
+          sha256sum Novera-source.zip .github/workflows/novera-build.yml
+          test ! -e project || { echo "Unexpected preexisting project directory"; exit 1; }
+          mkdir project
+          # Only the archive is built; no files from old expanded source trees.
+          unzip -q Novera-source.zip -d project
+          python3 project/tools/ci-prepare.py project .github/workflows/novera-build.yml
+          echo "Commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "Source/workflow pair verified." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install Android SDK
-        run: |
-          set -eu
-          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)
-          fi
-          test -n "$SDKMANAGER" && test -x "$SDKMANAGER" || { echo 'Android command-line tools missing on runner'; exit 1; }
-          # Do not request the removed legacy 'tools' package.
-          set +o pipefail
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null
-          set -o pipefail
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
-          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
-          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-      - name: Pure Java core smoke check
-        run: |
-          set -eu
-          if [ -f tools/check-core.sh ]; then
-            bash tools/check-core.sh
-          else
-            # Compatibility with v0.1.4 and earlier ZIPs.
-            OUT=$(mktemp -d)
-            trap 'rm -rf "$OUT"' EXIT
-            javac --release 17 -encoding UTF-8 -sourcepath app/src/main/java -d "$OUT" tools/CoreSelfCheck.java
-            java -cp "$OUT" com.novera.wallet.CoreSelfCheck
-          fi
-      - name: Unit tests and lint
-        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:lintDebug
-      - name: Restore signing key
+      - name: Verify Android SDK
+        working-directory: project
+        run: bash tools/ci-sdk.sh
+      - name: Independent JVM regression tests
+        working-directory: project
+        run: bash tools/check-core.sh
+      - name: Compile Android and run unit tests
+        working-directory: project
+        run: gradle --no-daemon --stacktrace :app:compileDebugJavaWithJavac :app:testDebugUnitTest :app:compileReleaseJavaWithJavac :app:testReleaseUnitTest
+      - name: Android lint (mandatory)
+        working-directory: project
+        run: gradle --no-daemon --stacktrace :app:lintDebug :app:lintRelease
+      - name: Restore existing private signing key
         env:
           KEY_B64: ${{ secrets.NOVERA_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.NOVERA_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.NOVERA_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.NOVERA_KEY_PASSWORD }}
         run: |
-          set -eu
-          test -n "$KEY_B64" || { echo 'Missing signing secret; see GitHub-Secrets.txt'; exit 1; }
-          test -n "$STORE_PASSWORD" && test -n "$KEY_ALIAS" && test -n "$KEY_PASSWORD" || { echo "Missing signing credentials"; exit 1; }
+          set -euo pipefail
+          : "${KEY_B64:?Missing NOVERA_KEYSTORE_BASE64}" "${STORE_PASSWORD:?Missing NOVERA_STORE_PASSWORD}" "${KEY_ALIAS:?Missing NOVERA_KEY_ALIAS}" "${KEY_PASSWORD:?Missing NOVERA_KEY_PASSWORD}"
           umask 077
           printf '%s' "$KEY_B64" | base64 --decode > "$RUNNER_TEMP/novera-signing.p12"
           keytool -list -keystore "$RUNNER_TEMP/novera-signing.p12" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null
+          keytool -exportcert -keystore "$RUNNER_TEMP/novera-signing.p12" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" -file "$RUNNER_TEMP/novera-cert.der" >/dev/null
           echo "NOVERA_KEYSTORE_PATH=$RUNNER_TEMP/novera-signing.p12" >> "$GITHUB_ENV"
       - name: Build signed release
+        working-directory: project
         env:
           NOVERA_STORE_PASSWORD: ${{ secrets.NOVERA_STORE_PASSWORD }}
           NOVERA_KEY_ALIAS: ${{ secrets.NOVERA_KEY_ALIAS }}
           NOVERA_KEY_PASSWORD: ${{ secrets.NOVERA_KEY_PASSWORD }}
         run: gradle --no-daemon --stacktrace :app:assembleRelease
-      - name: Verify APK signature
+      - name: Verify APK signature and version
+        working-directory: project
+        shell: bash
         run: |
-          set -eu
-          APK=app/build/outputs/apk/release/app-release.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
-          VERSION=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" app/build.gradle)
-          test -n "$VERSION"
-          mkdir -p dist
-          cp "$APK" "dist/Novera-v${VERSION}.apk"
-          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          set -euo pipefail
+          apk=app/build/outputs/apk/release/app-release.apk
+          sdk="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p ci-logs "$GITHUB_WORKSPACE/dist"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" | tee ci-logs/signature.txt
+          cert=$(sha256sum "$RUNNER_TEMP/novera-cert.der" | cut -d' ' -f1)
+          grep -iFx "Signer #1 certificate SHA-256 digest: $cert" ci-logs/signature.txt
+          "$sdk/aapt" dump badging "$apk" > ci-logs/badging.txt
+          grep -F "package: name='com.novera.wallet' versionCode='$NOVERA_VERSION_CODE' versionName='$NOVERA_VERSION'" ci-logs/badging.txt
+          grep -Fx "sdkVersion:'31'" ci-logs/badging.txt
+          grep -Fx "targetSdkVersion:'35'" ci-logs/badging.txt
+          "$sdk/zipalign" -c 4 "$apk"
+          cp "$apk" "$GITHUB_WORKSPACE/dist/Novera-v${NOVERA_VERSION}.apk"
+          cp ci-logs/signature.txt "$GITHUB_WORKSPACE/dist/"
+          (cd "$GITHUB_WORKSPACE/dist" && sha256sum *.apk > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: Novera-APK
@@ -107,11 +97,11 @@ jobs:
         with:
           name: Novera-checks
           path: |
-            app/build/test-results/
-            app/build/reports/tests/
-            app/build/reports/lint-results-debug.html
-            app/build/reports/lint-results-debug.xml
-            app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt
-      - name: Delete transient signing file
+            project/app/build/test-results/
+            project/app/build/reports/
+            project/app/build/intermediates/lint_intermediate_text_report/
+            project/ci-logs/
+          if-no-files-found: warn
+      - name: Remove temporary signing material
         if: always()
-        run: rm -f "$RUNNER_TEMP/novera-signing.p12"
+        run: rm -f "$RUNNER_TEMP/novera-signing.p12" "$RUNNER_TEMP/novera-cert.der"

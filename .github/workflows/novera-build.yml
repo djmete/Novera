@@ -1,4 +1,5 @@
 name: Novera Android build
+run-name: Novera Android build — ${{ github.ref_name }} — ${{ github.sha }}
 on:
   workflow_dispatch:
     inputs:
@@ -91,7 +92,9 @@ jobs:
           bash tools/ci-step.sh gradle gradle --version
       - name: Independent JVM regression tests
         working-directory: ${{ env.NOVERA_PROJECT_DIR }}
-        run: bash tools/ci-step.sh host bash tools/check-core.sh
+        run: |
+          echo "Host suite includes the shared Android forward-evidence fixture."
+          bash tools/ci-step.sh host bash tools/check-core.sh
       - name: Independent release security policy tests
         working-directory: ${{ env.NOVERA_PROJECT_DIR }}
         run: bash tools/ci-step.sh release-guard python3 tools/test_release_guard.py

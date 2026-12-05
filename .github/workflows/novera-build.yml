@@ -4,22 +4,22 @@ on:
   workflow_dispatch:
     inputs:
       verify_only:
-        description: Compile and verify without release signing or publishing an APK
+        description: Verification only (leave OFF to produce a signed APK)
         type: boolean
         default: false
         required: false
       emulator_min_sdk:
-        description: Run optional Android 12 (API 31) empty-wallet welcome/import-cancel UI and relaunch test
+        description: Optional Android 12 UI gate (leave OFF for normal APK build)
         type: boolean
         default: false
         required: false
       emulator_smoke:
-        description: Run optional Android 35 empty-wallet welcome/import-cancel UI and relaunch test
+        description: Optional Android 35 UI gate (leave OFF for normal APK build)
         type: boolean
         default: false
         required: false
       sepolia_probe:
-        description: Run optional public Sepolia read-only RPC agreement check
+        description: Optional Sepolia RPC gate (leave OFF for normal APK build)
         type: boolean
         default: false
         required: false
@@ -276,7 +276,7 @@ jobs:
               printf '| Recorded stage | Exit code |\n|---|---:|\n'
               while IFS=$'\t' read -r stage code; do printf '| %s | %s |\n' "$stage" "$code"; done < "$NOVERA_CI_LOGS/stages.tsv"
             fi
-            printf '\nIf preflight failed, upload the paired ZIP and YML and start a new workflow run; do not rerun an older commit.\n'
+            printf '\nIf preflight failed, upload the paired ZIP and YML and start a new workflow run; do not rerun an older commit. Optional emulator/RPC gates must pass when requested. For a normal signed APK, leave all four optional inputs unchecked; mandatory tests, lint and signature verification still run.\n'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Collect build diagnostics (even after failure)
         uses: actions/upload-artifact@v4

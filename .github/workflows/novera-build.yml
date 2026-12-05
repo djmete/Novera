@@ -1,177 +1,202 @@
-name: Novera Android build
+name: Velora OS APK
+# Velora v0.6: Android-hosted portable runtime; same package and signing identity.
 on:
   workflow_dispatch:
+  push:
+    branches: [main, master]
 permissions:
   contents: read
-concurrency:
-  group: novera-release-${{ github.ref }}
-  cancel-in-progress: false
 jobs:
-  apk:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: build-source
     steps:
-      - name: Prepare isolated build paths
-        shell: bash
-        run: |
-          set -euo pipefail
-          base="$RUNNER_TEMP/novera-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          mkdir -p "$base/logs" "$base/dist"
-          printf 'NOVERA_CI_ROOT=%s\nNOVERA_PROJECT_DIR=%s\nNOVERA_CI_LOGS=%s\nNOVERA_DIST_DIR=%s\n' "$base" "$base/project" "$base/logs" "$base/dist" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Verify paired release in clean runner workspace
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$NOVERA_CI_LOGS" "$NOVERA_DIST_DIR"
-          printf '### Novera build\n\nCommit: `%s`\n\n| Stage | Exit code |\n|---|---:|\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-          (
-            set -euo pipefail
-            test -f Novera-source.zip
-            python3 - Novera-source.zip <<'PYZIP'
-          import pathlib, stat, sys, zipfile
-          with zipfile.ZipFile(sys.argv[1]) as archive:
-              entries = archive.infolist()
-              names = set()
-              if not entries or len(entries) > 5000 or sum(i.file_size for i in entries) > 64 * 1024 * 1024:
-                  raise SystemExit('Source archive exceeds expected bounds')
-              for i in entries:
-                  name = i.filename
-                  parts = name.rstrip('/').split('/')
-                  mode = stat.S_IFMT(i.external_attr >> 16)
-                  if (not name or name.startswith('/') or '\\' in name or ':' in name or
-                      any(p in ('', '.', '..') for p in parts) or name.rstrip('/') in names or
-                      mode not in (0, stat.S_IFREG, stat.S_IFDIR) or i.flag_bits & 1):
-                      raise SystemExit('Unsafe or duplicate archive entry')
-                  names.add(name.rstrip('/'))
-              if not {'app/build.gradle', 'settings.gradle', '.github/workflows/novera-build.yml', 'tools/ci-prepare.py'} <= names:
-                  raise SystemExit('Source archive missing required root files')
-          PYZIP
-            unzip -tq Novera-source.zip
-            sha256sum Novera-source.zip .github/workflows/novera-build.yml
-            mkdir "$NOVERA_PROJECT_DIR"
-            unzip -q Novera-source.zip -d "$NOVERA_PROJECT_DIR"
-            python3 "$NOVERA_PROJECT_DIR/tools/ci-prepare.py" "$NOVERA_PROJECT_DIR" .github/workflows/novera-build.yml
-          ) 2>&1 | tee "$NOVERA_CI_LOGS/preflight.log"
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.11.1'
-      - name: Verify Android SDK and record versions
-        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
+          gradle-version: '8.9'
+      - name: Stage source ZIP or extracted project
+        working-directory: .
         run: |
-          bash tools/ci-step.sh sdk bash tools/ci-sdk.sh
-          bash tools/ci-step.sh java java -version
-          bash tools/ci-step.sh gradle gradle --version
-      - name: Independent JVM regression tests
-        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
-        run: bash tools/ci-step.sh host bash tools/check-core.sh
-      - name: Resolve dependencies and compile Android
-        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
-        run: |
-          bash tools/ci-step.sh dependencies gradle --no-daemon --console=plain --stacktrace :app:dependencies --configuration debugRuntimeClasspath
-          bash tools/ci-step.sh debug-compile gradle --no-daemon --console=plain --stacktrace :app:compileDebugJavaWithJavac
-      - name: Run debug unit tests and check APK packaging
-        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
-        run: |
-          bash tools/ci-step.sh debug-tests gradle --no-daemon --console=plain --stacktrace :app:testDebugUnitTest
-          bash tools/ci-step.sh debug-package gradle --no-daemon --console=plain --stacktrace :app:assembleDebug
-      - name: Android lint (mandatory)
-        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
-        run: bash tools/ci-step.sh lint gradle --no-daemon --console=plain --stacktrace :app:lintDebug :app:lintRelease
-      - name: Restore existing private signing key
+          python3 - <<'PYCODE'
+          import pathlib, shutil, zipfile, stat
+          root = pathlib.Path.cwd()
+          dst = root / 'build-source'
+          dst.mkdir(exist_ok=False)
+          archive = root / 'V3r-Emulator-source.zip'
+          if archive.is_file():
+              with zipfile.ZipFile(archive) as z:
+                  entries = z.infolist()
+                  if len(entries) > 2000 or sum(i.file_size for i in entries) > 64*1024*1024:
+                      raise SystemExit('Source ZIP exceeds limits')
+                  seen = set()
+                  for i in entries:
+                      rel = pathlib.PurePosixPath(i.filename)
+                      if rel.is_absolute() or '..' in rel.parts or not rel.parts or '\\' in i.filename or stat.S_ISLNK(i.external_attr >> 16):
+                          raise SystemExit('Unsafe source ZIP member')
+                      if rel in seen:
+                          raise SystemExit('Duplicate source ZIP member')
+                      seen.add(rel)
+                      if rel.parts[0] not in {'app','tests','tools','firmware','build.gradle','settings.gradle','gradle.properties','README.md','ROADMAP.md','TEST-RESULTS.txt','.gitignore'}:
+                          continue
+                      target = dst.joinpath(*rel.parts)
+                      if i.is_dir():
+                          target.mkdir(parents=True, exist_ok=True)
+                      else:
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          with z.open(i) as src, target.open('xb') as out:
+                              shutil.copyfileobj(src, out)
+          else:
+              for name in ('app','tests','tools','firmware','build.gradle','settings.gradle','gradle.properties','README.md','ROADMAP.md','TEST-RESULTS.txt'):
+                  src = root / name
+                  if src.is_dir(): shutil.copytree(src, dst / name)
+                  elif src.is_file(): shutil.copy2(src, dst / name)
+          for required in ('app/build.gradle','settings.gradle','tests/run.sh','tools/prepare-signing.sh','tools/signing-cert-sha256.txt','app/src/main/assets/default.vrom','firmware/system/events.vbc','firmware/system/apps/calculator.vbc','firmware/system/classic.properties'):
+              if not (dst / required).is_file():
+                  raise SystemExit('Missing source: '+required+'; upload current source ZIP at repository root')
+          import hashlib, re
+          version = re.search(r"versionName\s+'([^']+)'", (dst / 'app/build.gradle').read_text())
+          if not version: raise SystemExit('Missing source version')
+          summary = 'Source version: '+version.group(1)+'\n'
+          summary += 'Android-hosted Velora runtime; standalone hardware boot is not implemented.\n'
+          if archive.is_file(): summary += 'Source ZIP SHA-256: '+hashlib.sha256(archive.read_bytes()).hexdigest()+'\n'
+          (dst / 'source-stage-results.txt').write_text(summary)
+          print(summary+'Source staged successfully')
+          PYCODE
+      - name: Prepare persistent test APK signing identity
         env:
-          KEY_B64: ${{ secrets.NOVERA_KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.NOVERA_STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.NOVERA_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.NOVERA_KEY_PASSWORD }}
-        shell: bash
+          V3R_KEYSTORE_BASE64: ${{ secrets.V3R_KEYSTORE_BASE64 }}
+          V3R_KEYSTORE_PASSWORD: ${{ secrets.V3R_KEYSTORE_PASSWORD }}
+          V3R_SIGNING_FILE: ${{ runner.temp }}/v3r-signing.p12
+        run: bash tools/prepare-signing.sh
+      - name: Install Android SDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          manager="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$manager" ]]; then
+            manager=$(find "$SDK/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -1)
+          fi
+          test -x "$manager" || { echo 'Modern Android SDK command-line tools unavailable'; exit 1; }
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$(dirname "$manager")" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          # Avoid the retired SDK package called tools. Accept only via the modern manager.
+          set +o pipefail
+          yes | "$manager" --sdk_root="$SDK" --licenses > sdk-license-results.txt 2>&1
+          license_status=${PIPESTATUS[1]}
+          set -o pipefail
+          test "$license_status" = 0 || { tail -30 sdk-license-results.txt; exit "$license_status"; }
+          "$manager" --sdk_root="$SDK" --install 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 2>&1 | tee sdk-install-results.txt
+      - name: Run portable Velora runtime tests
+        run: |
+          set -o pipefail
+          cp app/src/main/assets/default.vrom /tmp/velora-factory-original.vrom
+          cp firmware/system/classic.properties /tmp/velora-art-original.properties
+          python3 tools/build-classic-art.py
+          cmp /tmp/velora-art-original.properties firmware/system/classic.properties
+          python3 tools/build-vrom.py
+          cmp /tmp/velora-factory-original.vrom app/src/main/assets/default.vrom
+          bash tests/run.sh | tee host-test-results.txt
+      - name: Compile Android Java against actual SDK (not host JDK)
+        env:
+          V3R_SIGNING_FILE: ${{ runner.temp }}/v3r-signing.p12
+          V3R_KEYSTORE_PASSWORD: ${{ secrets.V3R_KEYSTORE_PASSWORD }}
+        run: |
+          set -o pipefail
+          gradle --no-daemon :app:compileDebugJavaWithJavac 2>&1 | tee android-java-results.txt
+      - name: Build debug APK with persistent identity
+        env:
+          V3R_SIGNING_FILE: ${{ runner.temp }}/v3r-signing.p12
+          V3R_KEYSTORE_PASSWORD: ${{ secrets.V3R_KEYSTORE_PASSWORD }}
+        run: |
+          set -o pipefail
+          gradle --no-daemon :app:assembleDebug 2>&1 | tee apk-build-results.txt
+      - name: Verify APK signature, package and minimum Android version
         run: |
           set -euo pipefail
-          for k in KEY_B64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
-            if [[ -z "${!k}" ]]; then echo "Missing signing secret mapping: $k" | tee -a "$NOVERA_CI_LOGS/signing.log"; exit 1; fi
-          done
-          umask 077
-          key="$NOVERA_CI_ROOT/signing.p12"
-          if ! printf '%s' "$KEY_B64" | base64 --decode > "$key"; then echo 'Keystore Base64 decoding failed' | tee -a "$NOVERA_CI_LOGS/signing.log"; exit 1; fi
-          if ! keytool -list -keystore "$key" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null 2>&1; then echo 'Existing keystore or alias/password validation failed' | tee -a "$NOVERA_CI_LOGS/signing.log"; exit 1; fi
-          keytool -exportcert -keystore "$key" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" -file "$NOVERA_CI_ROOT/cert.der" >/dev/null 2>&1
-          echo 'Existing signing certificate extracted' > "$NOVERA_CI_LOGS/signing.log"
-          echo "NOVERA_KEYSTORE_PATH=$key" >> "$GITHUB_ENV"
-      - name: Release tests and signed APK
-        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
-        env:
-          NOVERA_STORE_PASSWORD: ${{ secrets.NOVERA_STORE_PASSWORD }}
-          NOVERA_KEY_ALIAS: ${{ secrets.NOVERA_KEY_ALIAS }}
-          NOVERA_KEY_PASSWORD: ${{ secrets.NOVERA_KEY_PASSWORD }}
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK" | tee apk-verification.txt
+          EXPECTED=$(cat tools/signing-cert-sha256.txt)
+          grep -Fx "Signer #1 certificate SHA-256 digest: $EXPECTED" apk-verification.txt
+          "$TOOLS/zipalign" -c -P 16 -v 4 "$APK" >> apk-verification.txt
+          "$TOOLS/aapt" dump badging "$APK" > apk-badging.txt
+          grep -Fx "sdkVersion:'31'" apk-badging.txt
+          VERSION=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" app/build.gradle)
+          CODE=$(sed -n "s/.*versionCode \([0-9]*\).*/\1/p" app/build.gradle)
+          grep -F "package: name='com.v3r.emulator' versionCode='$CODE' versionName='$VERSION'" apk-badging.txt
+          unzip -p "$APK" assets/default.vrom | cmp - app/src/main/assets/default.vrom
+          if unzip -Z1 "$APK" | grep -q 'libv3rcore.so'; then echo 'Unexpected legacy emulator core'; exit 1; fi
+      - name: Preserve build-verified APK before Android runtime testing
         run: |
-          bash tools/ci-step.sh release-tests gradle --no-daemon --console=plain --stacktrace :app:testReleaseUnitTest
-          bash tools/ci-step.sh release-package gradle --no-daemon --console=plain --stacktrace :app:assembleRelease
-      - name: Verify signed APK identity and archive
-        working-directory: ${{ env.NOVERA_PROJECT_DIR }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          apk=app/build/outputs/apk/release/app-release.apk
-          sdk="$ANDROID_HOME/build-tools/35.0.0"
-          test -s "$apk"
-          "$sdk/apksigner" verify --verbose --print-certs "$apk" | tee "$NOVERA_CI_LOGS/signature.txt"
-          cert=$(sha256sum "$NOVERA_CI_ROOT/cert.der" | cut -d' ' -f1)
-          grep -iFx "Signer #1 certificate SHA-256 digest: $cert" "$NOVERA_CI_LOGS/signature.txt"
-          "$sdk/aapt" dump badging "$apk" > "$NOVERA_CI_LOGS/badging.txt"
-          grep -F "package: name='com.novera.wallet' versionCode='$NOVERA_VERSION_CODE' versionName='$NOVERA_VERSION'" "$NOVERA_CI_LOGS/badging.txt"
-          grep -Fx "sdkVersion:'31'" "$NOVERA_CI_LOGS/badging.txt"
-          grep -Fx "targetSdkVersion:'35'" "$NOVERA_CI_LOGS/badging.txt"
-          "$sdk/zipalign" -c 4 "$apk"
-          cp "$apk" "$NOVERA_DIST_DIR/Novera-v${NOVERA_VERSION}.apk"
-          cp "$NOVERA_CI_LOGS/signature.txt" "$NOVERA_DIST_DIR/"
-          (cd "$NOVERA_DIST_DIR" && sha256sum *.apk > SHA256SUMS.txt)
-      - name: Upload verified APK
-        id: apk_artifact
-        uses: actions/upload-artifact@v4
+          mkdir -p diagnostic-apk
+          VERSION=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" app/build.gradle)
+          cp app/build/outputs/apk/debug/app-debug.apk "diagnostic-apk/Velora-OS-$VERSION-UNVERIFIED.apk"
+          printf '%s\n' 'Build and metadata checks passed. Android runtime tests are not verified by this artifact. Android host required.' > diagnostic-apk/STATUS.txt
+          cp source-stage-results.txt diagnostic-apk/SOURCE.txt
+          cp app/src/main/assets/default.vrom "diagnostic-apk/VeloraOS-$VERSION.vrom"
+          (cd diagnostic-apk && sha256sum *.apk *.vrom > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
         with:
-          name: Novera-APK
-          path: ${{ env.NOVERA_DIST_DIR }}/
+          name: Velora-OS-diagnostic-APK-runtime-unverified
+          path: build-source/diagnostic-apk/
           if-no-files-found: error
-          overwrite: true
-      - name: Write APK download summary
-        shell: bash
+      - name: Build Android instrumentation test APK
         env:
-          APK_URL: ${{ steps.apk_artifact.outputs.artifact-url }}
+          V3R_SIGNING_FILE: ${{ runner.temp }}/v3r-signing.p12
+          V3R_KEYSTORE_PASSWORD: ${{ secrets.V3R_KEYSTORE_PASSWORD }}
         run: |
-          set -euo pipefail
-          printf '\n### Signed APK ready\n\nVersion: `%s` (code `%s`)\n\n[Download Novera-APK](%s)\n\n' "$NOVERA_VERSION" "$NOVERA_VERSION_CODE" "$APK_URL" >> "$GITHUB_STEP_SUMMARY"
-          cat "$NOVERA_DIST_DIR/SHA256SUMS.txt" >> "$GITHUB_STEP_SUMMARY"
-      - name: Explain failed build and diagnostics
-        if: failure()
-        shell: bash
+          set -o pipefail
+          gradle --no-daemon :app:assembleDebugAndroidTest 2>&1 | tee android-test-build-results.txt
+      - name: Enable KVM for Android device smoke test
         run: |
-          set -euo pipefail
-          {
-            printf '\n### Build did not complete\n\nNo release APK is promised for a failed run. Download the `Novera-checks` artifact and inspect the failed stage.\n\n'
-            if [[ -f "$NOVERA_CI_LOGS/stages.tsv" ]]; then
-              printf '| Recorded stage | Exit code |\n|---|---:|\n'
-              while IFS=$'\t' read -r stage code; do printf '| %s | %s |\n' "$stage" "$code"; done < "$NOVERA_CI_LOGS/stages.tsv"
-            fi
-            printf '\nIf preflight failed, upload the paired ZIP and YML and start a new workflow run; do not rerun an older commit.\n'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Collect build diagnostics (even after failure)
-        uses: actions/upload-artifact@v4
-        if: always()
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Test Android 12 Velora runtime
+        uses: reactivecircus/android-emulator-runner@v2
         with:
-          name: Novera-checks
+          api-level: 31
+          target: default
+          arch: x86_64
+          disable-animations: false
+          script: cd build-source && bash tests/run-android.sh
+      - name: Package build output
+        run: |
+          mkdir -p output
+          VERSION=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" app/build.gradle)
+          test -n "$VERSION"
+          cp app/build/outputs/apk/debug/app-debug.apk "output/Velora-OS-$VERSION.apk"
+          cp app/src/main/assets/default.vrom "output/VeloraOS-$VERSION.vrom"
+          cp host-test-results.txt android-test-results.txt apk-verification.txt apk-badging.txt source-stage-results.txt README.md ROADMAP.md output/
+          if [[ -d screenshots ]]; then cp -r screenshots output/; fi
+          if [[ -f android-memory-results.txt ]]; then cp android-memory-results.txt output/; fi
+          (cd output && sha256sum *.apk *.vrom > SHA256SUMS.txt)
+          printf '%s\n' 'Android runtime smoke tests passed. Physical device, real telecom services and standalone boot not verified.' > output/STATUS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Velora-OS-APK
+          path: build-source/output/
+          if-no-files-found: error
+      - name: Preserve diagnostics if build or runtime gate fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Velora-OS-failure-logs
           path: |
-            ${{ env.NOVERA_CI_LOGS }}/
-            ${{ env.NOVERA_PROJECT_DIR }}/app/build/test-results/
-            ${{ env.NOVERA_PROJECT_DIR }}/app/build/reports/
-            ${{ env.NOVERA_PROJECT_DIR }}/app/build/intermediates/lint_intermediate_text_report/
-          if-no-files-found: warn
-          overwrite: true
-      - name: Remove temporary signing material
+            build-source/*-results.txt
+            build-source/apk-*.txt
+            build-source/screenshots/*.png
+          if-no-files-found: ignore
+      - name: Remove temporary signing key
         if: always()
-        run: rm -f "$NOVERA_CI_ROOT/signing.p12" "$NOVERA_CI_ROOT/cert.der"
+        working-directory: .
+        run: rm -f "${{ runner.temp }}/v3r-signing.p12"
